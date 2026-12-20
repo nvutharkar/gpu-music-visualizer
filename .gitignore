@@ -1,0 +1,14 @@
+build/
+out/
+.vs/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+*.pdb
+*.obj
+*.ilk
+*.exp
+*.lib
+__pycache__/
+*.pyc

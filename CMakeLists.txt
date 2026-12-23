@@ -121,40 +121,6 @@ add_executable(capture_wav
 )
 target_link_libraries(capture_wav PRIVATE audio_lib)
 
-# ---- M7: Analysis + OpenGL 4.5 bars visualizer (CPU path) ----
-add_library(analysis_lib STATIC
-    src/analysis/band_map.cpp
-    src/analysis/cpu_analyzer.cpp
-)
-target_include_directories(analysis_lib PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-target_link_libraries(analysis_lib PUBLIC fft_cpu audio_lib)
-
-add_library(render_lib STATIC
-    src/render/gl_context.cpp
-    src/render/shader.cpp
-    src/render/scene_bars.cpp
-)
-target_include_directories(render_lib PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-target_link_libraries(render_lib PUBLIC glad glfw)
-
-add_executable(viz
-    src/app/main.cpp
-)
-target_link_libraries(viz PRIVATE analysis_lib render_lib)
-
-add_executable(test_band_map
-    tests/test_band_map.cpp
-)
-target_include_directories(test_band_map PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
-)
-target_link_libraries(test_band_map PRIVATE analysis_lib)
-add_test(NAME test_band_map COMMAND test_band_map)
-
 # ---- M3: GPU FFT static library (tables + your k_window_bitrev & k_fft_stage) ----
 add_library(gpufft STATIC
     src/gpufft/tables.cu
@@ -174,6 +140,51 @@ target_include_directories(test_gpufft PRIVATE
 target_link_libraries(test_gpufft PRIVATE gpufft fft_cpu)
 add_test(NAME test_gpufft COMMAND test_gpufft)
 
+# ---- M7 + M8: Analysis (CPU + GPU readback) + OpenGL 4.5 bars visualizer ----
+add_library(analysis_lib STATIC
+    src/analysis/band_map.cpp
+    src/analysis/cpu_analyzer.cpp
+    src/analysis/gpu_analyzer.cu
+)
+target_include_directories(analysis_lib PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(analysis_lib PUBLIC fft_cpu audio_lib gpufft)
+
+add_library(render_lib STATIC
+    src/render/gl_context.cpp
+    src/render/shader.cpp
+    src/render/scene_bars.cpp
+    src/render/interop.cpp
+)
+target_include_directories(render_lib PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(render_lib PUBLIC glad glfw gpufft)
+
+add_executable(viz
+    src/app/main.cpp
+)
+target_link_libraries(viz PRIVATE analysis_lib render_lib)
+
+add_executable(test_band_map
+    tests/test_band_map.cpp
+)
+target_include_directories(test_band_map PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(test_band_map PRIVATE analysis_lib)
+add_test(NAME test_band_map COMMAND test_band_map)
+
+add_executable(test_analyzers_match
+    tests/test_analyzers_match.cpp
+)
+target_include_directories(test_analyzers_match PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(test_analyzers_match PRIVATE analysis_lib)
+add_test(NAME test_analyzers_match COMMAND test_analyzers_match)
+
 # ---- M4: FFT benchmark (scalar CPU, PFFFT, GPU stage, cuFFT) ----
 add_executable(bench_fft
     bench/bench_fft.cpp
@@ -182,3 +193,9 @@ target_include_directories(bench_fft PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(bench_fft PRIVATE gpufft fft_cpu CUDA::cufft)
+
+# ---- M9: Pipeline benchmark (CUDA-GL interop vs readback) ----
+add_executable(bench_pipeline
+    bench/bench_pipeline.cpp
+)
+target_link_libraries(bench_pipeline PRIVATE analysis_lib render_lib)

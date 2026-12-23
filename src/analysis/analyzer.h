@@ -42,3 +42,9 @@ struct Analyzer {
 };
 
 Analyzer cpu_analyzer_create(const AnalysisConfig& cfg, int sampleRate);
+Analyzer gpu_analyzer_create(const AnalysisConfig& cfg, int sampleRate);
+
+// Launches GPU analysis directly into device/interop pointers on the caller's stream.
+// No host readback and no stream synchronize (used by M9 CUDA-OpenGL interop).
+void gpu_analyzer_launch_device(Analyzer& a, const AudioRing& ring, const FrameInput& in,
+                                const AnalysisTargets& devOut, void* cudaStreamPtr);

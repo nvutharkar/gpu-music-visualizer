@@ -1,0 +1,264 @@
+# Benchmarks on GitHub's hosted runners, to measure CPUs we do not own.
+#
+# It runs only when started by hand, never on a push, a pull request or a
+# schedule: from the Actions tab ("Benchmark", "Run workflow") or with
+#
+#   gh workflow run bench.yml --ref <branch> -f runners=ubuntu-26.04-arm,macos-26
+#   gh run watch
+#   gh run download <run id> --dir bench-results
+#
+# GitHub offers a manual workflow only once this file is on the default
+# branch; --ref then picks the branch whose code is measured. Each runner
+# uploads its CSVs (and what the system says about its CPU) as an artifact
+# "bench-<runner>"; plot them at home:
+#
+#   uv run --with matplotlib python3 benchmarks/plot.py bench-results/bench-*/<runner>.csv -o ...
+#
+# Runners are virtual machines shared with other users, so expect more noise
+# than on your own hardware: the CSVs show the range over trials, and the
+# header the counter (Linux VMs may expose no cycle counter: then time).
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      runners:
+        description: "Runner labels, comma separated"
+        type: string
+        default: "ubuntu-26.04,ubuntu-26.04-arm,macos-26,macos-26-intel,windows-2025,windows-11-arm"
+      sweep:
+        description: "Measure all engines (benchmarks/run.py)"
+        type: boolean
+        default: true
+      fftw:
+        description: "Include FFTW, built from source (not on Windows ARM64)"
+        type: boolean
+        default: true
+      bench_args:
+        description: "bench_fft options for the sweep"
+        type: string
+        default: "--trials 3"
+      compare:
+        description: "Two revisions for benchmarks/compare.py, e.g. 'c14802c HEAD'; empty: none"
+        type: string
+        default: ""
+      compare_args:
+        description: "More compare.py options, e.g. '--sizes 32,64,1024'"
+        type: string
+        default: ""
+      many:
+        description: "LABEL=REV ... for benchmarks/compare_many.py, e.g. 'master=master new=HEAD'; empty: none"
+        type: string
+        default: ""
+      many_args:
+        description: "More compare_many.py options"
+        type: string
+        default: ""
+      by_cpu:
+        description: "JSON {CPU regex: {sweep, sweep_cmake, fftw, compares: [{revs: 'A B', name, args}], compare_args, many, many_args, rounds: [{name, many, args}], accuracy: [{revs: 'A B', name, args}]}}: a runner does the entry of its CPU instead of the inputs above, or nothing (benchmarks/ci_dispatch.py)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  runners:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.parse.outputs.list }}
+    steps:
+      - id: parse
+        env:
+          RUNNERS: ${{ inputs.runners }}
+        run: |
+          python3 -c 'import json, os; print("list=" + json.dumps([r.strip() for r in os.environ["RUNNERS"].split(",") if r.strip()]))' >> "$GITHUB_OUTPUT"
+
+  bench:
+    needs: runners
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.runners.outputs.list) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUNNER_LABEL: ${{ matrix.runner }}
+      SWEEP: ${{ inputs.sweep }}
+      FFTW: ${{ inputs.fftw }}
+      COMPARES: ""
+      BENCH_ARGS: ${{ inputs.bench_args }}
+      COMPARE: ${{ inputs.compare }}
+      COMPARE_ARGS: ${{ inputs.compare_args }}
+      MANY: ${{ inputs.many }}
+      MANY_ARGS: ${{ inputs.many_args }}
+      ROUNDS: ""
+      ACCURACY: ""
+      SWEEP_CMAKE: ""
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # compare.py exports any revision
+          submodules: recursive
+
+      - name: Prepare
+        run: |
+          mkdir -p out
+          if [ "$RUNNER_OS" = Windows ]; then echo "PY=python" >> "$GITHUB_ENV"; else echo "PY=python3" >> "$GITHUB_ENV"; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            # Ubuntu lets no unprivileged process count cycles (paranoid 4)
+            sudo sysctl -w kernel.perf_event_paranoid=1 || true
+          fi
+          {
+            echo "runner: $RUNNER_LABEL ($RUNNER_OS $RUNNER_ARCH)"
+            case "$RUNNER_OS" in
+              Linux) lscpu; cat /proc/cpuinfo | head -40
+                     # what bench_fft --events can count here
+                     for d in /sys/bus/event_source/devices/*/; do
+                       [ -d "$d/events" ] && echo "pmu $(basename "$d") (type $(cat "$d/type")): $(ls "$d/events" | tr '\n' ' ')"
+                     done ;;
+              macOS) sysctl -a | grep -E '^(machdep\.cpu|hw\.(model|perflevel|l1|l2|l3|ncpu|cpufrequency))' ;;
+              Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed,L2CacheSize,L3CacheSize" ;;
+            esac
+          } > "out/$RUNNER_LABEL-system.txt" 2>&1
+          cat "out/$RUNNER_LABEL-system.txt"
+
+      - name: CPU
+        id: cpu
+        env:
+          BY_CPU: ${{ inputs.by_cpu }}
+        run: |
+          model=$(grep -m1 -iE "model name|brand_string|^Name" "out/$RUNNER_LABEL-system.txt" || true)
+          echo "cpu: $model"
+          if [ -n "$BY_CPU" ]; then
+            # the entry of this CPU replaces the inputs sweep, fftw, compare_args, many and many_args
+            MODEL="$model" $PY - <<'EOF'
+          import json, os, re
+          table, model = json.loads(os.environ["BY_CPU"]), os.environ["MODEL"]
+          key = next((k for k in table if re.search(k, model, re.I)), None)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out, open(os.environ["GITHUB_ENV"], "a") as env:
+              if key is None:
+                  out.write("skip=true\n"); print("no entry for this CPU: skipping")
+              else:
+                  e = table[key]; print(f"entry {key!r}: {json.dumps(e)}")
+                  with open(f"out/{os.environ['RUNNER_LABEL']}-entry.txt", "w") as f: f.write(key + "\n")
+                  env.write(f"SWEEP={'true' if e.get('sweep') else 'false'}\n")
+                  env.write(f"SWEEP_CMAKE={e.get('sweep_cmake', '')}\n")
+                  env.write(f"FFTW={'true' if e.get('fftw', e.get('sweep')) else 'false'}\n")
+                  env.write("COMPARES=" + json.dumps(e.get("compares", [])) + "\n")
+                  env.write("ROUNDS=" + json.dumps(e.get("rounds", [])) + "\n")
+                  env.write("ACCURACY=" + json.dumps(e.get("accuracy", [])) + "\n")
+                  for k in ("compare_args", "many", "many_args"): env.write(f"{k.upper()}={e.get(k, '')}\n")
+          EOF
+          fi
+
+      - name: Sweep
+        id: sweep
+        if: env.SWEEP == 'true' && steps.cpu.outputs.skip != 'true'
+        run: |
+          fftw=
+          # FFTW's CMake build, the one Windows can use, has no NEON
+          if [ "$FFTW" = true ] && { [ "$RUNNER_OS" != Windows ] || [ "$RUNNER_ARCH" = X64 ]; }; then fftw=--fftw; fi
+          # BENCH_ARGS and fftw are split into words on purpose
+          # shellcheck disable=SC2086
+          $PY benchmarks/run.py $fftw ${SWEEP_CMAKE:+"--cmake=$SWEEP_CMAKE"} -o "out/$RUNNER_LABEL.csv" -- $BENCH_ARGS --quiet
+
+      - name: Diagnose
+        # if the sweep failed: each engine alone on one small case, to see which fails
+        if: failure() && steps.sweep.outcome == 'failure'
+        run: |
+          set +e
+          exe=$(find build_bench_cache/local -type f \( -name bench_fft -o -name bench_fft.exe \) | head -n 1)
+          echo "bench_fft: $exe"
+          "$exe" --list; echo "--list: exit $?"
+          for prec in f32 f64; do
+            for xform in real cplx; do
+              for engine in $("$exe" --list | sed -n "s/^$prec: //p"); do
+                "$exe" --engines "$engine" --prec "$prec" --xform "$xform" --sizes 32 --rounds 10 --case-seconds 0 --csv - > diag.out 2> diag.err
+                echo "$prec $xform $engine: exit $? $(tail -n 1 diag.err)"
+              done
+            done
+          done
+
+      - name: Compare
+        if: inputs.compare && steps.cpu.outputs.skip != 'true'
+        run: |
+          read -r rev_a rev_b <<< "$COMPARE"
+          if [ -z "$rev_b" ]; then echo "compare needs two revisions, got '$COMPARE'"; exit 1; fi
+          # shellcheck disable=SC2086
+          $PY benchmarks/compare.py "$rev_a" "$rev_b" $COMPARE_ARGS -o "out/$RUNNER_LABEL-cmp.csv" | tee "out/$RUNNER_LABEL-cmp.txt"
+
+      - name: Compares of the CPU's entry
+        # !cancelled(): also after a failed part, so that a rare CPU's landing is used
+        if: ${{ !cancelled() && env.COMPARES != '' && env.COMPARES != '[]' && steps.cpu.outputs.skip != 'true' }}
+        run: |
+          $PY - <<'EOF'
+          import json, os, shlex, subprocess, sys
+          lab, failed = os.environ["RUNNER_LABEL"], 0
+          for c in json.loads(os.environ["COMPARES"]):
+              a, b = c["revs"].split()
+              cmd = [sys.executable, "benchmarks/compare.py", a, b, *shlex.split(os.environ.get("COMPARE_ARGS", "")),
+                     *shlex.split(c.get("args", "")), "-o", f"out/{lab}-cmp-{c['name']}.csv"]
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              with open(f"out/{lab}-cmp-{c['name']}.txt", "w") as f: f.write(r.stdout + r.stderr)
+              print(c["name"], "exit", r.returncode, r.stdout[-2000:], r.stderr[-2000:])
+              failed |= r.returncode != 0
+          sys.exit(1 if failed else 0)
+          EOF
+
+      - name: Compare many
+        # !cancelled(): also after a failed part, so that a rare CPU's landing is used
+        if: ${{ !cancelled() && env.MANY != '' && steps.cpu.outputs.skip != 'true' }}
+        run: |
+          # shellcheck disable=SC2086
+          $PY benchmarks/compare_many.py $MANY $MANY_ARGS -o "out/$RUNNER_LABEL-many.csv" | tee "out/$RUNNER_LABEL-many.txt"
+
+      - name: Rounds of the CPU's entry
+        # more compare_many.py runs, {name, many: LABEL=REV ..., args}, each to out/<runner>-r-<name>.csv
+        # !cancelled(): also after a failed part, so that a rare CPU's landing is used
+        if: ${{ !cancelled() && env.ROUNDS != '' && env.ROUNDS != '[]' && steps.cpu.outputs.skip != 'true' }}
+        run: |
+          $PY - <<'EOF'
+          import json, os, shlex, subprocess, sys
+          lab, failed = os.environ["RUNNER_LABEL"], 0
+          for r in json.loads(os.environ["ROUNDS"]):
+              cmd = [sys.executable, "benchmarks/compare_many.py", *shlex.split(r["many"]), *shlex.split(r.get("args", "")),
+                     "-o", f"out/{lab}-r-{r['name']}.csv"]
+              print("running", " ".join(cmd), flush=True)
+              p = subprocess.run(cmd, capture_output=True, text=True)
+              with open(f"out/{lab}-r-{r['name']}.txt", "w") as f: f.write(p.stdout + p.stderr)
+              print(r["name"], "exit", p.returncode, p.stdout[-3000:], p.stderr[-3000:], flush=True)
+              failed |= p.returncode != 0
+          sys.exit(1 if failed else 0)
+          EOF
+
+      - name: Accuracy checks of the CPU's entry
+        # benchmarks/accuracy.py, {revs: 'A B', name, args}, each to out/<runner>-acc-<name>.csv and .txt
+        # !cancelled(): also after a failed part, so that a rare CPU's landing is used
+        if: ${{ !cancelled() && env.ACCURACY != '' && env.ACCURACY != '[]' && steps.cpu.outputs.skip != 'true' }}
+        run: |
+          $PY - <<'EOF'
+          import json, os, shlex, subprocess, sys
+          lab, failed = os.environ["RUNNER_LABEL"], 0
+          for c in json.loads(os.environ["ACCURACY"]):
+              a, b = c["revs"].split()
+              cmd = [sys.executable, "benchmarks/accuracy.py", a, b, *shlex.split(c.get("args", "")),
+                     "-o", f"out/{lab}-acc-{c['name']}.csv"]
+              print("running", " ".join(cmd), flush=True)
+              p = subprocess.run(cmd, capture_output=True, text=True)
+              with open(f"out/{lab}-acc-{c['name']}.txt", "w") as f: f.write(p.stdout + p.stderr)
+              print(c["name"], "exit", p.returncode, p.stdout[-3000:], p.stderr[-3000:], flush=True)
+              failed |= p.returncode != 0
+          sys.exit(1 if failed else 0)
+          EOF
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-${{ matrix.runner }}
+          path: out/
+          if-no-files-found: warn

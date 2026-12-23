@@ -1,0 +1,393 @@
+cmake_minimum_required(VERSION 3.10)
+project(PRETTY_FAST_FFT VERSION 1.4.0)
+
+# prefix this project's messages with [pffft] under cmake --log-context
+list(APPEND CMAKE_MESSAGE_CONTEXT pffft)
+
+include(GNUInstallDirs)
+
+# detect if pffft is the top-level project or built as a dependency
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  set(PFFFT_IS_TOPLEVEL ON)
+else()
+  set(PFFFT_IS_TOPLEVEL OFF)
+endif()
+
+# smaller library size?
+option(PFFFT_USE_TYPE_FLOAT  "activate single precision 'float'?" ON)
+option(PFFFT_USE_TYPE_DOUBLE "activate 'double' precision float?" ON)
+
+# architecture/optimization options
+option(PFFFT_USE_SIMD        "use SIMD (SSE/AVX/NEON/ALTIVEC) CPU features? - " ON)
+option(PFFFT_USE_SCALAR_VECT "use 4-element vector scalar operations (if no other SIMD)" ON)
+option(PFFFT_USE_HELIUM "use the experimental, unbenchmarked Arm Helium (MVE) backend on Armv8.1-M?" OFF)
+option(PFFFT_USE_WASM_RELAXED_SIMD "use WebAssembly Relaxed SIMD for higher performance? requires a browser/runtime with Relaxed SIMD support" OFF)
+option(PFFFT_DISABLE_PREFETCH "x86: leave the prefetching code out of the build (pffft turns the prefetches off at run time where they do not pay, see README)" OFF)
+option(PFFFT_DISABLE_WIDE "x86-64: single precision keeps its passes at 128 bits where the compiler targets AVX2 and FMA (no 256-bit kernels, see README), and neither precision has eight lanes" OFF)
+
+# what to install?
+option(INSTALL_PFFFT      "install pffft to CMAKE_INSTALL_PREFIX?" ON)
+option(INSTALL_PFDSP      "install pfdsp to CMAKE_INSTALL_PREFIX?" OFF)
+option(INSTALL_PFFASTCONV "install pffastconv to CMAKE_INSTALL_PREFIX?" OFF)
+
+# test options
+option(PFFFT_USE_BENCH_FFTW   "use FFTW3 from FFTW3_ROOT (see benchmarks/build_fftw.py) in fft benchmark?" OFF)
+option(PFFFT_USE_BENCH_GREEN  "use Green FFT in fft benchmark? - if exists in subdir" ON)
+option(PFFFT_USE_BENCH_KISS   "use KissFFT in fft benchmark? - if exists in subdir" ON)
+option(PFFFT_USE_BENCH_POCKET "use PocketFFT in fft benchmark? - if exists in subdir" ON)
+option(PFFFT_USE_BENCH_OOURA  "use Ooura's FFT in fft benchmark? - if exists in subdir" ON)
+option(PFFFT_USE_BENCH_MKL    "use Intel MKL in fft benchmark? needs to be installed" OFF)
+option(PFFFT_USE_FFTPACK      "compile and use FFTPACK in fft benchmark & validation?" ON)
+if (APPLE)
+  option(PFFFT_USE_BENCH_VDSP "use vDSP of Apple's Accelerate framework in fft benchmark?" ON)
+endif()
+
+option(PFFFT_USE_DEBUG_ASAN  "use the address sanitizer (gcc, clang)?" OFF)
+
+option(PFFFT_DISABLE_LINK_WITH_M "Disables linking with m library to build with clangCL from MSVC" OFF)
+
+# build control options (default to ON for top-level builds, OFF for subdirectory/FetchContent)
+option(PFFFT_BUILD_TESTS      "Build pffft tests?" ${PFFFT_IS_TOPLEVEL})
+option(PFFFT_BUILD_BENCHMARKS "Build pffft benchmarks?" ${PFFFT_IS_TOPLEVEL})
+option(PFFFT_BUILD_EXAMPLES   "Build pffft examples?" ${PFFFT_IS_TOPLEVEL})
+
+# C90 requires the gcc extensions for function attributes like always_inline
+# C99 provides the function attributes: no gcc extensions required
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_EXTENSIONS OFF)
+
+set(CMAKE_CXX_STANDARD 98)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# root source directory (for subdirectory CMakeLists.txt to reference source files)
+set(PFFFT_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+
+# populate what to install
+set(INSTALL_TARGETS "")
+set(INSTALL_HEADERS "")
+
+
+if ( (NOT PFFFT_USE_TYPE_FLOAT) AND (NOT PFFFT_USE_TYPE_DOUBLE) )
+  message(FATAL_ERROR "activate at least one of PFFFT_USE_TYPE_FLOAT or PFFFT_USE_TYPE_DOUBLE")
+endif()
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/")
+include(cmake/target_optimizations.cmake)
+include(cmake/compiler_warnings.cmake)
+include(cmake/simd_backend_probe.cmake)
+include(cmake/simd_dispatch.cmake)
+find_package(PAPI)
+
+
+if (PFFFT_USE_DEBUG_ASAN AND NOT MSVC)
+  # the compiler driver links its own runtime: libasan for gcc, the
+  # compiler-rt one for clang and AppleClang, which have no -lasan
+  set(ASANLIB "-fsanitize=address")
+else()
+  # MSVC needs /fsanitize=address only when compiling
+  set(ASANLIB "")
+endif()
+
+message(STATUS "INFO: CMAKE_C_COMPILER_ID is ${CMAKE_C_COMPILER_ID}")
+message(STATUS "INFO: CMAKE_CXX_COMPILER_ID is ${CMAKE_CXX_COMPILER_ID}")
+if (WIN32)
+  message(STATUS "INFO: detected WIN32")
+else()
+  message(STATUS "INFO: NOT WIN32")
+endif()
+if (MINGW)
+  message(STATUS "INFO: detected MINGW with compiler ${CMAKE_C_COMPILER_ID}")
+else()
+  message(STATUS "INFO: NOT MINGW")
+endif()
+if ( CMAKE_C_COMPILER_ID MATCHES "MSVC" )
+  message(STATUS "INFO: detected MSVC with compiler ${CMAKE_C_COMPILER_ID}")
+endif()
+
+
+########################################################################
+# select the release build type by default to get optimization flags
+########################################################################
+if(NOT CMAKE_BUILD_TYPE)
+   set(CMAKE_BUILD_TYPE "Release")
+   message(STATUS "Build type not specified: defaulting to release.")
+endif(NOT CMAKE_BUILD_TYPE)
+
+if ( MSVC )
+  # using Visual Studio C++, or clang-cl
+  add_definitions("/D_CRT_SECURE_NO_WARNINGS")
+
+  set(MSVC_DISABLED_WARNINGS_LIST
+      "C4996"
+  )
+endif()
+
+# The math library is only required on Unix
+if(NOT WIN32 AND NOT APPLE)
+  find_library(MATH_LIBRARY m)
+  if(MATH_LIBRARY)
+    if(PFFFT_DISABLE_LINK_WITH_M)
+      set(MATHLIB "")
+      message(STATUS "INFO: will not link math lib m as it is disabled")
+    else()
+      message(STATUS "INFO: detected Unix and found library: ${CMAKE_C_COMPILER_ID} will link math lib m")
+      set(MATHLIB ${MATH_LIBRARY})
+    endif()
+  else()
+    set(MATHLIB "")
+    message(WARNING "Could not find math lib m")
+  endif()
+else()
+  set(MATHLIB "")
+  message(STATUS "INFO: will not link math lib m, no need for this target")
+endif()
+
+set(STDCXXLIB "")
+if (MINGW)
+  set(STDCXXLIB "stdc++")
+endif()
+
+
+set( SIMD_FLOAT_HDRS ${PFFFT_SOURCE_DIR}/src/simd/pf_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_sse1_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_avx_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_altivec_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_neon_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_wasm_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_rvv_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_rvv_impl.h ${PFFFT_SOURCE_DIR}/src/simd/pf_helium_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_scalar_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_scalar_impl.h ${PFFFT_SOURCE_DIR}/src/simd/pf_may_alias.h ${PFFFT_SOURCE_DIR}/src/simd/pf_fma_x86.h )
+set( SIMD_DOUBLE_HDRS ${PFFFT_SOURCE_DIR}/src/simd/pf_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_avx_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_avx512_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_wasm_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_rvv_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_rvv_impl.h ${PFFFT_SOURCE_DIR}/src/simd/pf_scalar_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_scalar_impl.h ${PFFFT_SOURCE_DIR}/src/simd/pf_may_alias.h ${PFFFT_SOURCE_DIR}/src/simd/pf_fma_x86.h )
+
+if (PFFFT_USE_TYPE_FLOAT)
+  set( FLOAT_SOURCES src/pffft.c src/pffft_eight.c include/pffft/pffft.h ${SIMD_FLOAT_HDRS} )
+  if (INSTALL_PFFFT)
+    set(INSTALL_HEADERS ${INSTALL_HEADERS} include/pffft/pffft.h)
+  endif()
+else()
+  set( FLOAT_SOURCES  )
+endif()
+
+
+if (PFFFT_USE_TYPE_DOUBLE)
+  set( DOUBLE_SOURCES src/pffft_double.c src/pffft_double_eight.c include/pffft/pffft_double.h ${SIMD_DOUBLE_HDRS} )
+  if (INSTALL_PFFFT)
+    set(INSTALL_HEADERS ${INSTALL_HEADERS} include/pffft/pffft_double.h)
+  endif()
+else()
+  set( DOUBLE_SOURCES )
+endif()
+
+if (INSTALL_PFFFT)
+  set(INSTALL_HEADERS ${INSTALL_HEADERS} include/pffft/pffft_types.h)
+endif()
+
+######################################################
+
+# The settings the libraries PFFFT, PFDSP and PFFASTCONV share, in two calls
+# around each library's own, which keeps the order of their definitions and
+# options. pffft_library_begin(<target> <C|CXX>): the output name (the
+# target's name in lower case), _USE_MATH_DEFINES, the compiler's warnings
+# and the address sanitizer.
+function(pffft_library_begin target lang)
+  string(TOLOWER "${target}" _name)
+  set_target_properties(${target} PROPERTIES OUTPUT_NAME "${_name}")
+  target_compile_definitions(${target} PRIVATE _USE_MATH_DEFINES)
+  if (lang STREQUAL "CXX")
+    target_activate_cxx_compiler_warnings(${target})
+  else()
+    target_activate_c_compiler_warnings(${target})
+  endif()
+  if (PFFFT_USE_DEBUG_ASAN)
+    target_compile_options(${target} PRIVATE "-fsanitize=address")
+  endif()
+endfunction()
+
+# pffft_library_end(<target> <C|CXX> <static define> [LINK <libraries>...]
+#                   [PRIVATE_INCLUDES <dirs>...]): the libraries it links
+# (LINK, then ASan's and the math library), the include directories (the
+# public include/, then PRIVATE_INCLUDES), hidden symbols, and the
+# definition that tells the headers of a static library.
+function(pffft_library_end target lang static_define)
+  cmake_parse_arguments(_lib "" "" "LINK;PRIVATE_INCLUDES" ${ARGN})
+  target_link_libraries( ${target} ${_lib_LINK} ${ASANLIB} ${MATHLIB} )
+  target_include_directories(${target}
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+      ${_lib_PRIVATE_INCLUDES}
+  )
+  set_target_properties(${target} PROPERTIES
+    ${lang}_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+  )
+  if(NOT BUILD_SHARED_LIBS)
+    target_compile_definitions(${target} PUBLIC ${static_define})
+  endif()
+endfunction()
+
+# a build that dispatches at run time (cmake/simd_dispatch.cmake) compiles
+# pffft.c and pffft_double.c each followed by its precision's SIMD variants
+# (src/variants/), and pffft_dispatch.c last
+pffft_simd_dispatch_sources(PFFFT_DISPATCH_FRONT PFFFT_DISPATCH_BACK)
+# (CMake before 3.14 refuses REMOVE_ITEM on an empty list)
+if (PFFFT_DISPATCH_FRONT AND FLOAT_SOURCES)
+  list(REMOVE_ITEM FLOAT_SOURCES src/pffft.c)
+endif()
+if (PFFFT_DISPATCH_FRONT AND DOUBLE_SOURCES)
+  list(REMOVE_ITEM DOUBLE_SOURCES src/pffft_double.c)
+endif()
+# the CPU feature detection: pf_cpu_features.h and the file per architecture
+# that it includes (listed for IDEs)
+set(PF_CPU_FEATURES_HEADERS src/pf_cpu_features.h src/cpu_features/x86.h src/cpu_features/arm32.h
+    src/cpu_features/rv64.h src/cpu_features/ppc.h)
+add_library(PFFFT ${PFFFT_DISPATCH_FRONT} ${FLOAT_SOURCES} ${DOUBLE_SOURCES} src/pffft_common.c ${PFFFT_DISPATCH_BACK} src/pffft_dispatch.h src/pffft_dispatch_impl.h src/pffft_dispatch_variant.h src/pffft_names.h ${PF_CPU_FEATURES_HEADERS} src/pffft_tuning.h src/pffft_precision_impl.h src/pffft_priv_impl.h src/pffft_validate_simd_impl.h include/pffft/pffft_types.h include/pffft/pffft.hpp )
+add_library(PFFFT::PFFFT ALIAS PFFFT)
+# the eight-lane copies (src/pffft_eight.c): pffft.c and pffft_double.c hand
+# them setups where the flags target their backend (PFFFT_EIGHT_TWIN); the
+# variants of a build that dispatches likewise (cmake/simd_dispatch.cmake).
+# They include pffft.c or pffft_double.c, which unity builds must not merge.
+set_property(SOURCE src/pffft.c src/pffft_double.c APPEND PROPERTY COMPILE_DEFINITIONS PFFFT_EIGHT_TWIN=1)
+set_source_files_properties(src/pffft_eight.c src/pffft_double_eight.c PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+pffft_library_begin(PFFFT C)
+# pffft_common.c holds functions of both precisions (pffft_new_setup_tuned and
+# the SIMD variants): leave out the one not built
+if (NOT PFFFT_USE_TYPE_FLOAT)
+  target_compile_definitions(PFFFT PRIVATE PFFFT_COMMON_NO_FLOAT)
+endif()
+if (NOT PFFFT_USE_TYPE_DOUBLE)
+  target_compile_definitions(PFFFT PRIVATE PFFFT_COMMON_NO_DOUBLE)
+endif()
+if (PFFFT_USE_SCALAR_VECT)
+  target_compile_definitions(PFFFT PRIVATE PFFFT_SCALVEC_ENABLED=1)
+endif()
+target_set_c_arch_flags(PFFFT)
+# GCC's RISC-V vector code fuses multiplies and adds into FMAs even without
+# floating-point contraction (the default with -std=c99), and not alike in
+# every function: double-precision ordered transforms then differed in their
+# last bits from pffft_transform followed by pffft_zreorder (gcc 14 and 15).
+# With contraction, GCC fuses them in the source, the same way everywhere.
+if (CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
+  target_compile_options(PFFFT PRIVATE "-ffp-contract=fast")
+endif()
+if (NOT PFFFT_USE_SIMD)
+  target_compile_definitions(PFFFT PRIVATE PFFFT_SIMD_DISABLE=1)
+endif()
+if (PFFFT_DISABLE_PREFETCH)
+  target_compile_definitions(PFFFT PRIVATE PFFFT_DISABLE_PREFETCH=1)
+endif()
+if (PFFFT_DISABLE_WIDE)
+  target_compile_definitions(PFFFT PRIVATE PFFFT_DISABLE_WIDE=1)
+endif()
+pffft_simd_dispatch_apply(PFFFT)
+pffft_report_simd_backend(PFFFT)
+pffft_simd_dispatch_report()
+pffft_library_end(PFFFT C PFFFT_STATIC_DEFINE
+  PRIVATE_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include/pffft)
+if (INSTALL_PFFFT)
+  set(INSTALL_TARGETS ${INSTALL_TARGETS} PFFFT)
+  set(INSTALL_HEADERS ${INSTALL_HEADERS} include/pffft/pffft.hpp)
+endif()
+
+######################################################
+
+if (PFFFT_USE_TYPE_FLOAT)
+  # the SIMD variants (src/pfdsp_dispatch.h) after the functions, which
+  # keep their place in the library: those of a build that dispatches at
+  # run time (cmake/simd_dispatch.cmake), then the dispatcher
+  pfdsp_simd_dispatch_sources(PFDSP_DISPATCH_SOURCES)
+  add_library(PFDSP src/pf_mixer.cpp include/pffft/pf_mixer.h include/pffft/pf_cplx.h src/pf_carrier.cpp include/pffft/pf_carrier.h src/pf_cic.cpp include/pffft/pf_cic.h
+              ${PFDSP_DISPATCH_SOURCES}
+              src/pfdsp_dispatch.cpp src/pfdsp_dispatch_mixer.cpp src/pfdsp_dispatch_carrier.cpp
+              src/pfdsp_dispatch.h src/pfdsp_dispatch_mixer.h src/pfdsp_dispatch_carrier.h src/pfdsp_dispatch_names.h ${PF_CPU_FEATURES_HEADERS} include/pffft/pfdsp.h )
+  set_property(TARGET PFDSP PROPERTY CXX_STANDARD 11)
+  set_property(TARGET PFDSP PROPERTY CXX_STANDARD_REQUIRED ON)
+  pffft_library_begin(PFDSP CXX)
+  if (PFFFT_USE_SIMD)
+      target_set_cxx_arch_flags(PFDSP)
+  else()
+      target_compile_definitions(PFDSP PRIVATE PFFFT_SIMD_DISABLE=1)
+  endif()
+  pfdsp_simd_dispatch_apply(PFDSP)
+  pfdsp_simd_dispatch_report()
+  pffft_library_end(PFDSP CXX PFDSP_STATIC_DEFINE
+    PRIVATE_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include/pffft)
+  if (INSTALL_PFDSP)
+      set(INSTALL_TARGETS ${INSTALL_TARGETS} PFDSP)
+      set(INSTALL_HEADERS ${INSTALL_HEADERS} include/pffft/pf_mixer.h include/pffft/pf_cplx.h include/pffft/pf_carrier.h include/pffft/pf_cic.h include/pffft/pfdsp.h)
+  endif()
+endif()
+
+######################################################
+
+if (PFFFT_USE_TYPE_FLOAT)
+  # only 'float' supported in PFFASTCONV
+  add_library(PFFASTCONV src/pffastconv.c include/pffft/pffastconv.h include/pffft/pffft.h )
+  pffft_library_begin(PFFASTCONV C)
+  pffft_library_end(PFFASTCONV C PFFASTCONV_STATIC_DEFINE
+    LINK PFFFT PRIVATE_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/include/pffft)
+  if (INSTALL_PFFASTCONV)
+    set(INSTALL_TARGETS ${INSTALL_TARGETS} PFFASTCONV)
+    set(INSTALL_HEADERS ${INSTALL_HEADERS} include/pffft/pffastconv.h)
+  endif()
+endif()
+
+
+######################################################
+
+if (INSTALL_TARGETS)
+  install( TARGETS ${INSTALL_TARGETS}
+    EXPORT pffft-targets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    # a DLL is a RUNTIME artifact; CMake fills in a default destination for
+    # it only when neither ARCHIVE nor RUNTIME is given
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  )
+  install( FILES  ${INSTALL_HEADERS}  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/pffft)
+
+  # If ${INSTALL_TARGETS} is empty, then the export "pffft-targets" will
+  # not exist and the following command will fail so we must make it conditional
+  install(EXPORT pffft-targets
+    FILE pffft-targets.cmake
+    NAMESPACE PFFFT::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/pffft
+  )
+
+  include(CMakePackageConfigHelpers)
+
+  configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pffft-config.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/pffft-config.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/pffft
+  )
+
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/pffft-config-version.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+  )
+
+  install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/pffft-config.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/pffft-config-version.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/pffft
+  )
+  if (PFFFT_IS_TOPLEVEL AND NOT TARGET uninstall)
+    add_custom_target(uninstall
+        "${CMAKE_COMMAND}" -P "${CMAKE_SOURCE_DIR}/uninstall.cmake"
+    )
+  endif()
+endif()
+
+######################################################
+
+if (PFFFT_IS_TOPLEVEL AND (PFFFT_BUILD_TESTS OR PFFFT_BUILD_BENCHMARKS))
+  enable_testing()
+endif()
+
+if (PFFFT_BUILD_TESTS)
+  add_subdirectory(tests)
+endif()
+
+if (PFFFT_BUILD_BENCHMARKS)
+  add_subdirectory(benchmarks)
+endif()
+
+if (PFFFT_BUILD_EXAMPLES)
+  add_subdirectory(examples)
+endif()

@@ -93,6 +93,15 @@ void gpufft_stft(GpuFftPlan* plan, const float* d_audio, int hop, int batch, cud
 void gpufft_forward(GpuFftPlan* plan, float2* d_data, int batch, cudaStream_t stream) {
     assert(plan && d_data && batch > 0 && batch <= plan->maxBatch);
 
+    if (plan->variant == GPUFFT_SHARED) {
+        const int block = (plan->n / 2 < 512) ? (plan->n / 2) : 512;
+        const size_t shmemBytes = static_cast<size_t>(plan->n) * sizeof(float2);
+        k_fft_shared<<<batch, block, shmemBytes, stream>>>(
+            d_data, plan->d_twiddle, plan->d_bitrev, plan->n, plan->log2n);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     constexpr int kBlock = 256;
     const size_t totalSamples = static_cast<size_t>(batch) * static_cast<size_t>(plan->n);
     const int permGrid = static_cast<int>((totalSamples + kBlock - 1) / kBlock);

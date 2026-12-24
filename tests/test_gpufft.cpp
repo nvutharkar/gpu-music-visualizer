@@ -86,6 +86,58 @@ TEST_CASE("GPUFFT_STAGE forward matches CPU reference across sizes and batches")
     }
 }
 
+TEST_CASE("GPUFFT_SHARED forward matches CPU reference for N <= 4096") {
+    const int sizes[] = {256, 1024, 2048, 4096};
+    const int batches[] = {1, 7, 64, 1000};
+
+    std::mt19937 rng(54321);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    for (int n : sizes) {
+        PffftPlan cpuPlan = pffft_plan_create(n);
+
+        for (int batch : batches) {
+            const size_t total = static_cast<size_t>(batch) * static_cast<size_t>(n);
+            std::vector<float2> hostIn(total);
+            for (size_t i = 0; i < total; ++i) {
+                hostIn[i] = make_float2(dist(rng), dist(rng));
+            }
+
+            GpuFftPlan* gpuPlan = gpufft_create(n, batch, GPUFFT_SHARED);
+            float2* d_data = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_data, total * sizeof(float2)));
+            CUDA_CHECK(cudaMemcpy(d_data, hostIn.data(), total * sizeof(float2), cudaMemcpyHostToDevice));
+            gpufft_forward(gpuPlan, d_data, batch, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float2> hostOut(total);
+            CUDA_CHECK(cudaMemcpy(hostOut.data(), d_data, total * sizeof(float2), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaFree(d_data));
+            gpufft_destroy(gpuPlan);
+
+            const int checkIdx[] = {0, batch / 2, batch - 1};
+            double maxErr = 0.0;
+            std::vector<Complex> cpuBuf(static_cast<size_t>(n));
+            for (int b : checkIdx) {
+                const size_t off = static_cast<size_t>(b) * static_cast<size_t>(n);
+                for (int i = 0; i < n; ++i) {
+                    cpuBuf[static_cast<size_t>(i)] = Complex{hostIn[off + i].x, hostIn[off + i].y};
+                }
+                pffft_forward(cpuPlan, cpuBuf.data());
+                double err = rel_l2_error(hostOut.data() + off, cpuBuf.data(), static_cast<size_t>(n));
+                if (err > maxErr) maxErr = err;
+            }
+
+            CAPTURE(n);
+            CAPTURE(batch);
+            CAPTURE(maxErr);
+            CHECK(maxErr < 1e-4);
+        }
+
+        pffft_plan_destroy(cpuPlan);
+    }
+}
+
 TEST_CASE("GPUFFT_STAGE gpufft_stft windows start at exact hop offsets with Hann window") {
     constexpr int n = 256;
     constexpr int hop = 64;

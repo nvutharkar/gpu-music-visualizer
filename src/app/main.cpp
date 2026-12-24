@@ -1,6 +1,8 @@
 #include "analysis/analyzer.h"
 #include "audio/audio_ring.h"
 #include "audio/capture.h"
+#include "latency/click_test.h"
+#include "latency/probe.h"
 #include "m0/cuda_check.h"
 #include "particles/particle_params.h"
 #include "particles/particle_system.h"
@@ -13,6 +15,18 @@
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
 #include <cuda_runtime.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -27,6 +41,16 @@ namespace {
 
 constexpr int kSpecHistory = 1024;
 
+double process_memory_mb() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+    }
+#endif
+    return 0.0;
+}
+
 enum class RunMode {
     Interop,
     Readback,
@@ -40,6 +64,7 @@ struct AppState {
     const char* modeLabel = "";
     OrbitCamera camera{};
     int particleCount = 1000000;
+    float liveFps = 0.0f;
 };
 
 const char* scene_name(int s) {
@@ -55,8 +80,8 @@ const char* scene_name(int s) {
 void update_window_title(GLFWwindow* win, const AppState& st) {
     char buf[256];
     std::snprintf(buf, sizeof(buf),
-                  "GPU Music Visualizer — %s (%d pts, bloom:%s) [%s]  1:Particles 2:Bars 3:Spec 4:Tunnel B:Bloom",
-                  scene_name(st.activeScene), st.particleCount,
+                  "GPU Music Visualizer — %s (%d pts, %.0f fps, bloom:%s) [%s]  1:Sphere 2:Bars 3:Spec 4:Tunnel B:Bloom",
+                  scene_name(st.activeScene), st.particleCount, st.liveFps,
                   st.bloomEnabled ? "ON" : "OFF", st.modeLabel);
     glfwSetWindowTitle(win, buf);
 }
@@ -137,9 +162,11 @@ int main(int argc, char** argv) {
     bool allowNonNvidia = false;
     bool bloom = true;
     bool particleAudio = true;
+    bool traceMode = false;
+    bool latencyTest = false;
     RunMode mode = RunMode::Interop;
     int maxFrames = 0;
-    int initialScene = 0;   // Default: 3D Particles
+    int initialScene = 0;
     int particleCount = 1000000;
 
     for (int i = 1; i < argc; ++i) {
@@ -159,6 +186,10 @@ int main(int argc, char** argv) {
             bloom = false;
         } else if (std::strcmp(argv[i], "--no-audio-react") == 0) {
             particleAudio = false;
+        } else if (std::strcmp(argv[i], "--trace") == 0) {
+            traceMode = true;
+        } else if (std::strcmp(argv[i], "--latency-test") == 0) {
+            latencyTest = true;
         } else if (std::strcmp(argv[i], "--particles") == 0 && i + 1 < argc) {
             particleCount = std::clamp(std::atoi(argv[++i]), 1000, 10000000);
         } else if (std::strcmp(argv[i], "--scene") == 0 && i + 1 < argc) {
@@ -168,8 +199,8 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "Usage: %s [--particles N] [--scene 1|2|3|4] [--no-bloom] "
-                         "[--no-audio-react] [--interop | --readback | --cpu] "
-                         "[--mic] [--no-vsync] [--frames N]\n",
+                         "[--no-audio-react] [--trace] [--latency-test] "
+                         "[--interop | --readback | --cpu] [--mic] [--no-vsync] [--frames N]\n",
                          argv[0]);
             return 1;
         }
@@ -205,9 +236,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("Audio: %s (%d Hz, %d ch)\n", cap.deviceName, cap.sampleRate, cap.nativeChannels);
-    std::printf("Analyzer: %s | Particles: %d | Bloom: %s\n",
-                modeLabel, particleCount, bloom ? "ON" : "OFF");
-    std::printf("Controls: 1=Particles  2=Bars  3=Spectrogram  4=Tunnel  B=Bloom  Drag=Orbit  Scroll=Zoom  Esc=Quit\n");
+    std::printf("Analyzer: %s | Particles: %d | Bloom: %s | Trace: %s\n",
+                modeLabel, particleCount, bloom ? "ON" : "OFF", traceMode ? "ON" : "OFF");
+    std::printf("Controls: 1=Sphere  2=Bars  3=Spectrogram  4=Tunnel  B=Bloom  Drag=Orbit  Scroll=Zoom  Esc=Quit\n");
 
     AnalysisConfig cfg{};
     Analyzer analyzer = (mode == RunMode::Cpu)
@@ -226,7 +257,6 @@ int main(int argc, char** argv) {
     glTextureSubImage2D(specTex, 0, 0, 0, cfg.numBands, kSpecHistory, GL_RED, GL_FLOAT, zeros.data());
     int specHead = 0;
 
-    // 3D particle system (always CUDA on GPU with direct VBO interop — zero CPU copies).
     ParticleParams pParams{};
     GpuParticleSystem gpuParticles{};
     InteropBuffer particleVbo{};
@@ -240,7 +270,6 @@ int main(int argc, char** argv) {
         particleVbo = interop_create(static_cast<size_t>(particleCount) * sizeof(ParticleVertex));
     }
 
-    // Host staging buffers (only used in --cpu and --readback modes for audio features).
     std::vector<float> columns, bands, features;
     GLuint bandsBuf = 0, featuresBuf = 0;
     InteropBuffer interopCols{}, interopBands{}, interopFeat{};
@@ -275,7 +304,13 @@ int main(int argc, char** argv) {
     kSceneSpectrogram.init();
     kSceneTunnel.init();
 
+    ClickTest clickTest{};
+    if (latencyTest) {
+        click_test_start(clickTest);
+    }
+
     if (!audio_capture_start(cap)) {
+        if (latencyTest) click_test_stop(clickTest);
         scene_particles_shutdown();
         kSceneBars.shutdown();
         kSceneSpectrogram.shutdown();
@@ -300,16 +335,31 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    auto probe = std::make_unique<LatencyProbe>();
+    const double startMemMb = process_memory_mb();
+
     uint64_t lastEndFrame = 0;
+    uint64_t droppedHops = 0;
     int frameCount = 0;
     int glErrorCount = 0;
     std::vector<double> frameMsSamples;
-    if (maxFrames > 0) frameMsSamples.reserve(static_cast<size_t>(maxFrames));
+    frameMsSamples.reserve(maxFrames > 0 ? static_cast<size_t>(maxFrames) : 4096);
+
+    // Click-test detector state
+    float clickBuf[256]{};
+    int clickFlashFrames = 0;
+    int64_t lastFlashQpc = 0;
+    std::vector<double> clickCapToSwapMs;
 
     const auto tStart = std::chrono::steady_clock::now();
     auto tPrev = tStart;
+    auto tTitle = tStart;
+    int titleFrames = 0;
 
     while (!glfwWindowShouldClose(gl.window)) {
+        FrameTrace trace{};
+        trace.qpc[ST_FRAME_START] = latency_qpc_now();
+
         const auto tNow = std::chrono::steady_clock::now();
         float rawDt = std::chrono::duration<float>(tNow - tPrev).count();
         tPrev = tNow;
@@ -322,25 +372,55 @@ int main(int argc, char** argv) {
         appState.camera.update(dt);
 
         const uint64_t fw = ring->framesWritten.load(std::memory_order_acquire);
+        trace.qpc[ST_CAPTURE] = ring->lastWriteQpc.load(std::memory_order_relaxed);
+
         int hops = 1;
         uint64_t endFrame = fw;
         if (fw > lastEndFrame) {
             uint64_t delta = fw - lastEndFrame;
-            hops = static_cast<int>(delta / static_cast<uint64_t>(cfg.hop));
-            hops = std::clamp(hops, 1, cfg.maxHops);
+            uint64_t rawHops = delta / static_cast<uint64_t>(cfg.hop);
+            if (lastEndFrame > 0 && rawHops > static_cast<uint64_t>(cfg.maxHops)) {
+                droppedHops += (rawHops - static_cast<uint64_t>(cfg.maxHops));
+            }
+            hops = static_cast<int>(std::clamp<uint64_t>(rawHops, 1, static_cast<uint64_t>(cfg.maxHops)));
         }
         lastEndFrame = endFrame;
+        trace.endFrame = endFrame;
+        trace.hops = hops;
+
+        // Detect live click peak in loopback audio for --latency-test.
+        bool flashNow = false;
+        if (latencyTest && endFrame >= 256 && ring->readSpan(0, endFrame, 256, clickBuf)) {
+            float peak = 0.0f;
+            for (float s : clickBuf) {
+                float a = std::fabs(s);
+                if (a > peak) peak = a;
+            }
+            double sinceLastFlashMs =
+                static_cast<double>(trace.qpc[ST_FRAME_START] - lastFlashQpc) *
+                (1000.0 / latency_qpc_freq());
+            if (peak > 0.12f && (lastFlashQpc == 0 || sinceLastFlashMs > 400.0)) {
+                clickFlashFrames = 2;
+                lastFlashQpc = trace.qpc[ST_FRAME_START];
+                flashNow = true;
+            }
+        }
 
         FrameInput fi{endFrame, hops};
         if (mode == RunMode::Interop) {
             MappedTargets mapped = interop_map(interopCols, interopBands, interopFeat, sharedStream);
             gpu_analyzer_launch_device(analyzer, *ring, fi, mapped.t, sharedStream);
+            trace.qpc[ST_UPLOADED] = latency_qpc_now();
 
-            // Particle update reads BOTH mapped.t.features AND mapped.t.bands DIRECTLY on the GPU
-            // (zero CPU copy) and writes ParticleVertex records straight into the OpenGL VBO.
             auto* d_vbo = static_cast<ParticleVertex*>(interop_map_one(particleVbo, sharedStream));
             gpu_particles_step(gpuParticles, dt, mapped.t.features, mapped.t.bands, cfg.numBands,
                                appState.enableAudioParticles, d_vbo, sharedStream);
+            if (traceMode) {
+                // Only sync inside --trace mode so normal rendering stays fully pipelined.
+                CUDA_CHECK(cudaStreamSynchronize(sharedStream));
+            }
+            trace.qpc[ST_GPU_DONE] = latency_qpc_now();
+
             interop_unmap_one(particleVbo, sharedStream);
             interop_unmap(interopCols, interopBands, interopFeat, sharedStream);
 
@@ -348,6 +428,8 @@ int main(int argc, char** argv) {
         } else {
             AnalysisTargets targets{columns.data(), bands.data(), features.data()};
             analyzer.run(analyzer.self, *ring, fi, targets);
+            trace.qpc[ST_UPLOADED] = latency_qpc_now();
+
             glNamedBufferSubData(bandsBuf, 0, static_cast<GLsizeiptr>(cfg.numBands * sizeof(float)),
                                  bands.data());
             glNamedBufferSubData(featuresBuf, 0, static_cast<GLsizeiptr>(8 * sizeof(float)),
@@ -362,10 +444,16 @@ int main(int argc, char** argv) {
             auto* d_vbo = static_cast<ParticleVertex*>(interop_map_one(particleVbo, sharedStream));
             gpu_particles_step(gpuParticles, dt, d_featuresFallback, d_bandsFallback, cfg.numBands,
                                appState.enableAudioParticles, d_vbo, sharedStream);
+            if (traceMode) CUDA_CHECK(cudaStreamSynchronize(sharedStream));
+            trace.qpc[ST_GPU_DONE] = latency_qpc_now();
             interop_unmap_one(particleVbo, sharedStream);
         }
 
-        if (appState.activeScene == 0) {
+        if (clickFlashFrames > 0) {
+            glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            --clickFlashFrames;
+        } else if (appState.activeScene == 0) {
             ParticleRenderParams pr{};
             pr.vbo = particleVbo.glBuffer;
             pr.count = particleCount;
@@ -393,15 +481,43 @@ int main(int argc, char** argv) {
             else if (appState.activeScene == 2) kSceneSpectrogram.draw(fd);
             else kSceneTunnel.draw(fd);
         }
+        trace.qpc[ST_DRAW_SUBMITTED] = latency_qpc_now();
 
         glfwSwapBuffers(gl.window);
+        trace.qpc[ST_SWAP_RETURNED] = latency_qpc_now();
+
+        if (flashNow && trace.qpc[ST_CAPTURE] > 0) {
+            double c2w = static_cast<double>(trace.qpc[ST_SWAP_RETURNED] - trace.qpc[ST_CAPTURE]) *
+                         (1000.0 / latency_qpc_freq());
+            if (c2w >= 0.0 && c2w < 500.0) {
+                clickCapToSwapMs.push_back(c2w);
+                std::printf("  [click #%zu] capture-to-swap = %.2f ms\n", clickCapToSwapMs.size(), c2w);
+            }
+        }
+
+        if (traceMode && frameCount >= 20) {
+            probe->record(trace);
+        }
+
         while (glGetError() != GL_NO_ERROR) {
             ++glErrorCount;
         }
 
-        if (maxFrames > 0 && frameCount >= 20) {
-            frameMsSamples.push_back(static_cast<double>(rawDt) * 1000.0);
+        if (frameCount >= 20) {
+            if (frameMsSamples.size() < 200000) {
+                frameMsSamples.push_back(static_cast<double>(rawDt) * 1000.0);
+            }
         }
+
+        ++titleFrames;
+        double titleElapsed = std::chrono::duration<double>(tNow - tTitle).count();
+        if (titleElapsed >= 0.5) {
+            appState.liveFps = static_cast<float>(titleFrames / titleElapsed);
+            update_window_title(gl.window, appState);
+            titleFrames = 0;
+            tTitle = tNow;
+        }
+
         ++frameCount;
         if (maxFrames > 0 && frameCount >= maxFrames) {
             break;
@@ -410,7 +526,11 @@ int main(int argc, char** argv) {
 
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaGetLastError());
-    std::printf("Frames rendered: %d, GL errors: %d\n", frameCount, glErrorCount);
+    const double endMemMb = process_memory_mb();
+
+    std::printf("\nSummary: frames=%d, gl_errors=%d, dropped_hops=%llu, ram_start=%.1f MB, ram_end=%.1f MB\n",
+                frameCount, glErrorCount, static_cast<unsigned long long>(droppedHops),
+                startMemMb, endMemMb);
     if (!frameMsSamples.empty()) {
         double sum = 0.0;
         for (double v : frameMsSamples) sum += v;
@@ -419,10 +539,21 @@ int main(int argc, char** argv) {
         size_t i99 = static_cast<size_t>(std::floor(0.99 * static_cast<double>(frameMsSamples.size() - 1)));
         double p50 = frameMsSamples[frameMsSamples.size() / 2];
         double p99 = frameMsSamples[i99];
-        std::printf("Frame time (excl. first 20): mean=%.3f ms (%.1f FPS)  p50=%.3f ms  p99=%.3f ms\n",
-                    mean, 1000.0 / std::max(mean, 1e-6), p50, p99);
+        double targetBudget = 1000.0 / static_cast<double>(std::max(gl.refreshRate, 1));
+        std::printf("Frame time (excl. first 20, vsync=%s): mean=%.3f ms (%.1f FPS)  p50=%.3f ms  p99=%.3f ms  (budget %.2f ms @ %d Hz)\n",
+                    vsync ? "on" : "off", mean, 1000.0 / std::max(mean, 1e-6), p50, p99,
+                    targetBudget, gl.refreshRate);
+    }
+    if (traceMode) {
+        probe->summarize(stdout);
+    }
+    if (!clickCapToSwapMs.empty()) {
+        std::sort(clickCapToSwapMs.begin(), clickCapToSwapMs.end());
+        std::printf("Click-test median capture-to-swap: %.2f ms (%zu clicks)\n",
+                    clickCapToSwapMs[clickCapToSwapMs.size() / 2], clickCapToSwapMs.size());
     }
 
+    if (latencyTest) click_test_stop(clickTest);
     audio_capture_stop(cap);
     audio_capture_shutdown(cap);
     scene_particles_shutdown();

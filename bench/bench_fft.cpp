@@ -218,6 +218,42 @@ int main(int argc, char** argv) {
                 gpufft_destroy(gpuPlan);
             }
 
+            // ---- 3b. GPUFFT_SHARED (shared-memory CUDA FFT, n <= 4096) ----
+            if (n <= 4096) {
+                GpuFftPlan* shPlan = gpufft_create(n, batch, GPUFFT_SHARED);
+
+                for (int w = 0; w < warmup; ++w) {
+                    gpufft_forward(shPlan, d_data, batch, stream);
+                }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                times.clear();
+                for (int r = 0; r < reps; ++r) {
+                    CUDA_CHECK(cudaEventRecord(evStart, stream));
+                    gpufft_forward(shPlan, d_data, batch, stream);
+                    CUDA_CHECK(cudaEventRecord(evStop, stream));
+                    CUDA_CHECK(cudaEventSynchronize(evStop));
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, evStart, evStop));
+                    times.push_back(static_cast<double>(ms));
+                }
+                write_row(csv, "gpu_shared", "compute", n, batch, reps, median_ms(times));
+
+                times.clear();
+                for (int r = 0; r < reps; ++r) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    CUDA_CHECK(cudaMemcpyAsync(d_data, h_in, bytes, cudaMemcpyHostToDevice, stream));
+                    gpufft_forward(shPlan, d_data, batch, stream);
+                    CUDA_CHECK(cudaMemcpyAsync(h_out, d_data, bytes, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    auto t1 = std::chrono::steady_clock::now();
+                    times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                }
+                write_row(csv, "gpu_shared", "with_transfer", n, batch, reps, median_ms(times));
+
+                gpufft_destroy(shPlan);
+            }
+
             // ---- 4. cuFFT (vendor reference upper bound) ----
             {
                 cufftHandle handle{};

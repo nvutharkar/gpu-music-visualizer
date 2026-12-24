@@ -159,11 +159,13 @@ add_library(render_lib STATIC
     src/render/scene_tunnel.cpp
     src/render/scene_particles.cpp
     src/render/interop.cpp
+    src/latency/probe.cpp
+    src/latency/click_test.cpp
 )
 target_include_directories(render_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(render_lib PUBLIC glad glfw gpufft)
+target_link_libraries(render_lib PUBLIC glad glfw gpufft audio_lib)
 
 # ---- 3D Particle System (CUDA simulation + multithreaded CPU comparison) ----
 add_library(particles_lib STATIC

@@ -35,7 +35,9 @@ def plot_curves(data, sizes, batches, out_path: str):
         ("cpu_scalar", "compute", "CPU scalar", "--", "o"),
         ("cpu_pffft", "compute", "CPU PFFFT (SIMD)", "-", "s"),
         ("gpu_stage", "compute", "GPU stage (compute)", "-", "^"),
+        ("gpu_shared", "compute", "GPU shared (compute)", "-", "v"),
         ("gpu_stage", "with_transfer", "GPU stage (+transfer)", ":", "^"),
+        ("gpu_shared", "with_transfer", "GPU shared (+transfer)", ":", "v"),
         ("cufft", "compute", "cuFFT (compute)", "-", "d"),
         ("cufft", "with_transfer", "cuFFT (+transfer)", ":", "d"),
     ]
@@ -116,6 +118,8 @@ def main() -> int:
     plot_curves(data, sizes, batches, os.path.join(out_dir, "bench_fft_curves.png"))
     plot_speedup_heatmap(data, sizes, batches, "gpu_stage", "compute",
                          os.path.join(out_dir, "bench_fft_crossover_stage.png"))
+    plot_speedup_heatmap(data, sizes, batches, "gpu_shared", "compute",
+                         os.path.join(out_dir, "bench_fft_crossover_shared.png"))
     plot_speedup_heatmap(data, sizes, batches, "cufft", "compute",
                          os.path.join(out_dir, "bench_fft_crossover_cufft.png"))
     return 0

@@ -21,3 +21,5 @@ struct Scene {
 };
 
 extern const Scene kSceneBars;
+extern const Scene kSceneSpectrogram;
+extern const Scene kSceneTunnel;

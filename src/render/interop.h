@@ -30,3 +30,7 @@ MappedTargets interop_map(InteropBuffer& columns, InteropBuffer& bands, InteropB
 // Unmaps all three buffers in one call on `stream`. Safe for OpenGL to read afterward.
 void interop_unmap(InteropBuffer& columns, InteropBuffer& bands, InteropBuffer& features,
                    cudaStream_t stream);
+
+// Single-buffer map/unmap helpers for the 3D particle VBO (GL_ARRAY_BUFFER).
+void* interop_map_one(InteropBuffer& buf, cudaStream_t stream);
+void  interop_unmap_one(InteropBuffer& buf, cudaStream_t stream);

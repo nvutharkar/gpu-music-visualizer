@@ -75,3 +75,15 @@ void interop_unmap(InteropBuffer& columns, InteropBuffer& bands, InteropBuffer& 
     };
     CUDA_CHECK(cudaGraphicsUnmapResources(3, resources, stream));
 }
+
+void* interop_map_one(InteropBuffer& buf, cudaStream_t stream) {
+    CUDA_CHECK(cudaGraphicsMapResources(1, &buf.resource, stream));
+    void* ptr = nullptr;
+    size_t sz = 0;
+    CUDA_CHECK(cudaGraphicsResourceGetMappedPointer(&ptr, &sz, buf.resource));
+    return ptr;
+}
+
+void interop_unmap_one(InteropBuffer& buf, cudaStream_t stream) {
+    CUDA_CHECK(cudaGraphicsUnmapResources(1, &buf.resource, stream));
+}

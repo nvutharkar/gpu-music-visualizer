@@ -155,6 +155,9 @@ add_library(render_lib STATIC
     src/render/gl_context.cpp
     src/render/shader.cpp
     src/render/scene_bars.cpp
+    src/render/scene_spectrogram.cpp
+    src/render/scene_tunnel.cpp
+    src/render/scene_particles.cpp
     src/render/interop.cpp
 )
 target_include_directories(render_lib PUBLIC
@@ -162,10 +165,20 @@ target_include_directories(render_lib PUBLIC
 )
 target_link_libraries(render_lib PUBLIC glad glfw gpufft)
 
+# ---- 3D Particle System (CUDA simulation + multithreaded CPU comparison) ----
+add_library(particles_lib STATIC
+    src/particles/particle_system.cu
+    src/particles/particle_cpu.cpp
+)
+target_include_directories(particles_lib PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(particles_lib PUBLIC CUDA::cudart)
+
 add_executable(viz
     src/app/main.cpp
 )
-target_link_libraries(viz PRIVATE analysis_lib render_lib)
+target_link_libraries(viz PRIVATE analysis_lib render_lib particles_lib)
 
 add_executable(test_band_map
     tests/test_band_map.cpp
@@ -185,6 +198,15 @@ target_include_directories(test_analyzers_match PRIVATE
 target_link_libraries(test_analyzers_match PRIVATE analysis_lib)
 add_test(NAME test_analyzers_match COMMAND test_analyzers_match)
 
+add_executable(test_scenes_m10_m11
+    tests/test_scenes_m10_m11.cpp
+)
+target_include_directories(test_scenes_m10_m11 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(test_scenes_m10_m11 PRIVATE analysis_lib)
+add_test(NAME test_scenes_m10_m11 COMMAND test_scenes_m10_m11)
+
 # ---- M4: FFT benchmark (scalar CPU, PFFFT, GPU stage, cuFFT) ----
 add_executable(bench_fft
     bench/bench_fft.cpp
@@ -199,3 +221,9 @@ add_executable(bench_pipeline
     bench/bench_pipeline.cpp
 )
 target_link_libraries(bench_pipeline PRIVATE analysis_lib render_lib)
+
+# ---- 3D Particle benchmark (multithreaded CPU vs CUDA, 10k..4M) ----
+add_executable(bench_particles
+    bench/bench_particles.cpp
+)
+target_link_libraries(bench_particles PRIVATE particles_lib)
